@@ -146,6 +146,10 @@ pub fn operator_router(state: AppState) -> Router {
                 .delete(delete_host),
         )
         .route("/v1/hosts/{id}/scan", axum::routing::post(trigger_scan))
+        .route(
+            "/v1/hosts/{id}/scans/order",
+            axum::routing::put(reorder_host_scans),
+        )
         .route("/v1/hosts/{id}/processes", get(host_processes))
         .route("/v1/hosts/{id}/files", get(host_files))
         .route("/v1/hosts/{id}/connections", get(host_connections))
@@ -3202,7 +3206,16 @@ async fn host_processes(
             host_kind_count(&state, HostId(id), "process", q.scan_id, q.inventory.as_deref())
                 .await?;
         let mut source = if count > 0 { "scan" } else { "none" };
-        if is_virtual && want_latest && count == 0 {
+        let scan_missing = match q.scan_id {
+            Some(sid) => state
+                .store
+                .get_scan(ScanId(sid))
+                .await
+                .map(|s| s.meta.is_none())
+                .unwrap_or(true),
+            None => false,
+        };
+        if is_virtual && count == 0 && (want_latest || scan_missing) {
             let n = crate::sift_api::virtual_ingest_count_preferred(
                 &state,
                 &host,
@@ -3244,7 +3257,18 @@ async fn host_processes(
     let mut count = processes.len();
 
     // Virtual agents: ClickHouse platform blob (disk fallback) for latest inventory.
-    if is_virtual && want_latest && count == 0 {
+    // Also fall back when a stale/deleted scan_id was requested (common after purge
+    // or before a snapshot was rebuilt).
+    let scan_missing = match q.scan_id {
+        Some(sid) => state
+            .store
+            .get_scan(ScanId(sid))
+            .await
+            .map(|s| s.meta.is_none())
+            .unwrap_or(true),
+        None => false,
+    };
+    if is_virtual && count == 0 && (want_latest || scan_missing) {
         let raw = crate::sift_api::load_virtual_jsonl_preferred(&state, &host).await;
         if !raw.is_empty() {
             source = "virtual_ingest";
@@ -3343,7 +3367,16 @@ async fn host_files(
             file_count = n;
         }
         let mut source = if file_count > 0 { "scan" } else { "none" };
-        if is_virtual && want_latest && file_count == 0 {
+        let scan_missing = match q.scan_id {
+            Some(sid) => state
+                .store
+                .get_scan(ScanId(sid))
+                .await
+                .map(|s| s.meta.is_none())
+                .unwrap_or(true),
+            None => false,
+        };
+        if is_virtual && file_count == 0 && (want_latest || scan_missing) {
             let n = crate::sift_api::virtual_ingest_count_preferred(
                 &state,
                 &host,
@@ -3482,7 +3515,16 @@ async fn host_files(
 
     let mut source = if !files.is_empty() { "scan" } else { "none" };
 
-    if is_virtual && want_latest && files.is_empty() {
+    let scan_missing = match q.scan_id {
+        Some(sid) => state
+            .store
+            .get_scan(ScanId(sid))
+            .await
+            .map(|s| s.meta.is_none())
+            .unwrap_or(true),
+        None => false,
+    };
+    if is_virtual && files.is_empty() && (want_latest || scan_missing) {
         let raw =
             crate::sift_api::load_virtual_files_jsonl_preferred(&state, &host, limit).await;
         if !raw.is_empty() {
@@ -3616,6 +3658,39 @@ async fn trigger_scan(
         })
         .await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+#[derive(Deserialize)]
+pub struct ReorderHostScansBody {
+    /// Newest-first scan ids for this host. `scan_ids[0]` becomes the latest.
+    pub scan_ids: Vec<Uuid>,
+}
+
+async fn reorder_host_scans(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ReorderHostScansBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    if body.scan_ids.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "scan_ids required".into(),
+        ));
+    }
+    let _host = state.store.get_host(HostId(id)).await?;
+    let metas = state
+        .store
+        .reorder_host_scans(HostId(id), body.scan_ids)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "host_id": id,
+        "count": metas.len(),
+        "scans": metas.iter().map(|m| serde_json::json!({
+            "scan_id": m.scan_id,
+            "display_order": m.display_order,
+            "finished_at": m.finished_at,
+        })).collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -4747,6 +4822,7 @@ async fn node_results(
             import_folders: vec![],
             import_files: vec![],
             tags: vec![],
+            display_order: None,
             inventory: None,
         };
         state

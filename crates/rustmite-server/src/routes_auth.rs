@@ -121,7 +121,21 @@ async fn login(
             .await;
             return Err((StatusCode::UNAUTHORIZED, "invalid credentials".into()));
         }
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("suspended") {
+                crate::audit::audit_auth_event(
+                    &state,
+                    &username,
+                    "login",
+                    false,
+                    serde_json::json!({ "reason": "suspended" }),
+                )
+                .await;
+                return Err((StatusCode::FORBIDDEN, "account is suspended".into()));
+            }
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, msg));
+        }
     };
 
     if OperatorAuth::user_needs_mfa(&user) {
@@ -231,6 +245,7 @@ async fn me(
             id: ctx.user_id,
             username: ctx.username.clone(),
             role: ctx.role.as_str().into(),
+            suspended: false,
             totp_enabled: false,
             webauthn_enabled: false,
             webauthn_credentials: Vec::new(),
@@ -535,6 +550,7 @@ async fn create_user(
 struct PatchUserBody {
     role: Option<String>,
     password: Option<String>,
+    suspended: Option<bool>,
 }
 
 async fn patch_user(
@@ -544,8 +560,16 @@ async fn patch_user(
     Json(body): Json<PatchUserBody>,
 ) -> Result<Json<UserRecord>, (StatusCode, String)> {
     require_admin(&ctx).map_err(|s| (s, "forbidden".into()))?;
+    if body.suspended == Some(true) && ctx.user_id == id {
+        return Err((StatusCode::BAD_REQUEST, "cannot suspend your own account".into()));
+    }
     let rec = auth(&state)
-        .update_user(id, body.role.as_deref(), body.password.as_deref())
+        .update_user(
+            id,
+            body.role.as_deref(),
+            body.password.as_deref(),
+            body.suspended,
+        )
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "not found".into()))?;

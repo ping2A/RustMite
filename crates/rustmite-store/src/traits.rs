@@ -75,6 +75,19 @@ pub trait Store: Send + Sync {
             "update_scan_inventory not supported".into(),
         ))
     }
+
+    /// Persist a manual newest-first order for a host's retained scans.
+    /// `scan_ids[0]` becomes the newest; all listed scans must belong to `host_id`.
+    async fn reorder_host_scans(
+        &self,
+        host_id: rustmite_proto::HostId,
+        scan_ids: Vec<Uuid>,
+    ) -> StoreResult<Vec<rustmite_proto::ScanMeta>> {
+        let _ = (host_id, scan_ids);
+        Err(crate::error::StoreError::Backend(
+            "reorder_host_scans not supported".into(),
+        ))
+    }
     async fn insert_observations(&self, rows: Vec<StoredObservation>) -> StoreResult<()>;
     async fn insert_findings(&self, findings: Vec<Finding>) -> StoreResult<()>;
     async fn list_findings(&self, filter: FindingFilter) -> StoreResult<Vec<Finding>>;

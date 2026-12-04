@@ -1028,30 +1028,21 @@
     }
     updateQueueBadge();
     renderLiveStrip();
-    // Avoid full re-render while the user is typing in a filter box (poll would
-    // recreate the input and race with debounce timers).
+    // Avoid full re-render while the user is editing a field (poll would recreate
+    // inputs and wipe in-progress password / settings / filter edits).
     const ae = document.activeElement;
-    const typingFilter = ae && (
-      ae.id === "hostQ"
-      || ae.id === "siftHostQ"
-      || ae.id === "siftTag"
-      || ae.id === "siftResultQ"
-      || ae.id === "checkQ"
-      || ae.id === "anomarkHostQ"
-      || ae.id === "anomarkHostTag"
-      || ae.id === "anomarkAutoHostQ"
-      || ae.id === "anomarkAutoHostTag"
-      || ae.id === "anomarkTrainHostQ"
-      || ae.id === "anomarkTrainHostTag"
-      || ae.id === "anomarkTrainName"
-      || ae.id === "anomarkTrainOrder"
-      || ae.id === "anomarkTrainLines"
-      || ae.id === "anomarkTrainPath"
-    );
-    if (typingFilter) return;
+    const tag = ae && String(ae.tagName || "").toLowerCase();
+    const editingField = !!(ae && (
+      tag === "input"
+      || tag === "textarea"
+      || tag === "select"
+      || ae.isContentEditable
+    ));
+    if (editingField) return;
+    // Settings is form-heavy (password, MFA, infra knobs). Poll must not rebuild
+    // the page — use tab Refresh buttons / navigation for updates instead.
     if (
       state.view === "queue"
-      || state.view === "settings"
       || state.view === "dashboard"
       || state.view === "hosts"
     ) {
@@ -2097,15 +2088,51 @@
 
     wireFindingRows(root);
 
+    const openSiblingScan = (sid) => {
+      if (!sid || sid === String(id)) return;
+      openScanById(sid, { tab: state.scanDetail?.tab || "overview" }).catch((err) => toast(err.message));
+    };
     const scanSel = $("#scanPageSelect");
     if (scanSel) {
-      scanSel.addEventListener("change", () => {
-        const sid = scanSel.value || "";
-        if (sid && sid !== String(id)) {
-          openScanById(sid, { tab: state.scanDetail?.tab || "overview" }).catch((err) => toast(err.message));
+      scanSel.addEventListener("change", () => openSiblingScan(scanSel.value || ""));
+    }
+    $$("[data-scan-jump]", root).forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        openSiblingScan(btn.getAttribute("data-scan-jump") || "");
+      });
+    });
+
+    $$("[data-scan-move]", root).forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!hostId) return;
+        const sid = btn.getAttribute("data-scan-id") || String(id);
+        const dir = btn.getAttribute("data-scan-move");
+        if (!sid || (dir !== "up" && dir !== "down")) return;
+        const ordered = hostScansFor(hostId)
+          .map((s) => String(s.job?.id || s.meta?.scan_id || ""))
+          .filter(Boolean);
+        const idx = ordered.indexOf(sid);
+        if (idx < 0) return;
+        const swapWith = dir === "up" ? idx - 1 : idx + 1;
+        if (swapWith < 0 || swapWith >= ordered.length) return;
+        const next = ordered.slice();
+        const tmp = next[idx];
+        next[idx] = next[swapWith];
+        next[swapWith] = tmp;
+        $$("[data-scan-move]", root).forEach((b) => { b.disabled = true; });
+        try {
+          await persistHostScanOrder(hostId, next);
+          toast("Scan order updated");
+          render();
+        } catch (err) {
+          toast(err.message || "Could not reorder scans");
+          $$("[data-scan-move]", root).forEach((b) => { b.disabled = false; });
         }
       });
-    }
+    });
 
     let findSortKey = "when";
     let findSortDir = "desc";
@@ -2374,6 +2401,36 @@
     bindView();
   }
 
+  /** Newest-first sort key: manual display_order when set, else finished_at / created_at. */
+  function scanNewestScore(s) {
+    const m = s?.meta || {};
+    const j = s?.job || {};
+    const ord = m.display_order;
+    if (ord != null && Number.isFinite(Number(ord))) {
+      return { ranked: true, n: Number(ord), when: "" };
+    }
+    const when = String(m.finished_at || j.updated_at || j.created_at || j.id || "");
+    const ms = Date.parse(when);
+    return {
+      ranked: false,
+      n: Number.isFinite(ms) ? ms : 0,
+      when,
+    };
+  }
+
+  function compareScansNewestFirst(a, b) {
+    const ka = scanNewestScore(a);
+    const kb = scanNewestScore(b);
+    if (ka.ranked || kb.ranked) {
+      if (ka.n !== kb.n) return kb.n - ka.n;
+      return String(kb.when).localeCompare(String(ka.when));
+    }
+    if (ka.when && kb.when && ka.when !== kb.when) {
+      return kb.when.localeCompare(ka.when);
+    }
+    return kb.n - ka.n;
+  }
+
   function hostScansFor(hostId) {
     if (!hostId) return [];
     return (state.scans || [])
@@ -2381,17 +2438,36 @@
         const hid = s.job?.host_id || s.meta?.host_id;
         return hid && String(hid) === String(hostId);
       })
-      .sort((a, b) => {
-        const ta = String(b.meta?.finished_at || b.job?.created_at || b.job?.id || "");
-        const tb = String(a.meta?.finished_at || a.job?.created_at || a.job?.id || "");
-        return ta.localeCompare(tb);
-      });
+      .sort(compareScansNewestFirst);
+  }
+
+  /** Persist newest-first scan order for a host; updates `display_order` on local scan rows. */
+  async function persistHostScanOrder(hostId, orderedIds) {
+    if (!hostId || !orderedIds?.length) throw new Error("Missing host or scan list");
+    const pack = await api(`/v1/hosts/${encodeURIComponent(hostId)}/scans/order`, {
+      method: "PUT",
+      body: { scan_ids: orderedIds },
+    });
+    const byId = new Map((pack.scans || []).map((row) => [String(row.scan_id), row]));
+    for (const s of state.scans || []) {
+      const id = String(s.job?.id || s.meta?.scan_id || "");
+      const row = byId.get(id);
+      if (row && s.meta) s.meta.display_order = row.display_order;
+    }
+    // Keep open scan detail meta in sync when this page is showing one of the moved scans.
+    if (state.scanDetail?.status?.meta) {
+      const sid = String(state.scanDetail.id || "");
+      const row = byId.get(sid);
+      if (row) state.scanDetail.status.meta.display_order = row.display_order;
+    }
+    state._siftScansByHost = null;
+    return pack;
   }
 
   function scanPagePickerHtml(hostId, selectedScanId) {
     const hostScans = hostScansFor(hostId);
     if (!hostScans.length) {
-      return `<div class="scan-page-picker muted">No other retained scans for this host.</div>`;
+      return `<div class="scan-page-picker scan-page-picker--empty muted">No retained scans for this host.</div>`;
     }
     const opts = hostScans.map((s, i) => {
       const sid = String(s.job?.id || s.meta?.scan_id || "");
@@ -2399,13 +2475,65 @@
       const sel = String(selectedScanId || "") === sid ? "selected" : "";
       return `<option value="${esc(sid)}" ${sel} title="${esc(scanPickerLabel(s, i))}">${esc(scanPickerLabel(s, i))}</option>`;
     }).filter(Boolean).join("");
-    return `<div class="scan-page-picker">
-      <label>Scan for this host
-        <select id="scanPageSelect" class="ml-select" title="Switch to another retained scan for this host">
-          ${opts}
-        </select>
-      </label>
-      <span class="muted" style="font-size:0.75rem">${hostScans.length} retained · choose to open that scan’s full page</span>
+    const curIdx = hostScans.findIndex((s) => String(s.job?.id || s.meta?.scan_id || "") === String(selectedScanId || ""));
+    const curMeta = curIdx >= 0 ? (hostScans[curIdx].meta || {}) : {};
+    const canReorder = hostScans.length > 1 && curIdx >= 0;
+    const sidCur = String(selectedScanId || "");
+    const rail = hostScans.map((s, i) => {
+      const sid = String(s.job?.id || s.meta?.scan_id || "");
+      if (!sid) return "";
+      const active = sid === sidCur;
+      const when = fmtWhen(scanWhen(s));
+      const tags = scanTagsList(s);
+      const tip = scanPickerLabel(s, i);
+      return `<button type="button"
+          class="scan-hist-dot${active ? " is-active" : ""}"
+          data-scan-jump="${esc(sid)}"
+          title="${esc(tip)}"
+          aria-label="${esc(`Open scan #${i + 1}: ${tip}`)}"
+          aria-current="${active ? "true" : "false"}">
+          <span class="scan-hist-dot-mark" aria-hidden="true"></span>
+          <span class="scan-hist-dot-meta">
+            <span class="scan-hist-dot-idx">#${i + 1}</span>
+            <span class="scan-hist-dot-when">${esc(when)}</span>
+            ${tags[0] ? `<span class="scan-hist-dot-tag">${esc(tags[0])}</span>` : ""}
+          </span>
+        </button>`;
+    }).filter(Boolean).join("");
+    const manual = curMeta.display_order != null;
+    return `<div class="scan-page-picker${canReorder ? " scan-page-picker--reorderable" : ""}">
+      <div class="scan-page-picker-top">
+        <div class="scan-page-picker-title">
+          <strong>Host scan history</strong>
+          <span class="muted">${hostScans.length} retained</span>
+          ${manual ? `<span class="tag warn" title="Position set manually (not by finished time)">manual order</span>` : ""}
+        </div>
+        <label class="scan-page-picker-select">
+          <span class="sr-only">Open another retained scan</span>
+          <select id="scanPageSelect" class="ml-select" title="Switch to another retained scan for this host">
+            ${opts}
+          </select>
+        </label>
+      </div>
+      <div class="scan-hist-rail" role="list" aria-label="Retained scans, newest first">
+        <span class="scan-hist-rail-cap muted" aria-hidden="true">newer</span>
+        <div class="scan-hist-rail-track">${rail}</div>
+        <span class="scan-hist-rail-cap muted" aria-hidden="true">older</span>
+      </div>
+      ${canReorder ? `
+      <div class="scan-page-reorder" data-no-open-scan>
+        <button type="button" class="btn ghost tiny scan-reorder-btn" data-scan-move="up" data-scan-id="${esc(sidCur)}" ${curIdx === 0 ? "disabled" : ""} title="Move this scan earlier (toward newer)">
+          <span aria-hidden="true">↑</span> Earlier
+        </button>
+        <div class="scan-reorder-pos" title="Position in host history (1 = newest)">
+          <span class="scan-reorder-pos-num">${curIdx + 1}</span>
+          <span class="scan-reorder-pos-of">of ${hostScans.length}</span>
+        </div>
+        <button type="button" class="btn ghost tiny scan-reorder-btn" data-scan-move="down" data-scan-id="${esc(sidCur)}" ${curIdx >= hostScans.length - 1 ? "disabled" : ""} title="Move this scan later (toward older)">
+          Later <span aria-hidden="true">↓</span>
+        </button>
+        <p class="scan-reorder-hint muted">Reorder when finished times are wrong. Drag is also available on the host’s Imports / Scans list.</p>
+      </div>` : `<p class="scan-reorder-hint muted">Only one retained scan — import or run another to enable reordering.</p>`}
     </div>`;
   }
 
@@ -4750,7 +4878,7 @@
       const st = String(j.state || m.outcome || "").toLowerCase();
       if (st && !["complete", "failed", "cancelled"].includes(st) && !m.finished_at) continue;
       const when = m.finished_at || j.updated_at || j.created_at || "";
-      if (!when) continue;
+      if (!when && m.display_order == null) continue;
       const setLabel = j.check_set || (m.probe_version === "virtual-import" ? "virtual-import" : "scan");
       const tags = Array.isArray(m.tags) ? m.tags.map((t) => String(t || "").trim()).filter(Boolean) : [];
       let list = map.get(hid);
@@ -4758,10 +4886,18 @@
         list = [];
         map.set(hid, list);
       }
-      list.push({ sid, when, setLabel, outcome: m.outcome || j.state || "", tags });
+      list.push({
+        sid,
+        when,
+        setLabel,
+        outcome: m.outcome || j.state || "",
+        tags,
+        display_order: m.display_order,
+        _scan: s,
+      });
     }
     for (const list of map.values()) {
-      list.sort((a, b) => String(b.when).localeCompare(String(a.when)));
+      list.sort((a, b) => compareScansNewestFirst(a._scan || a, b._scan || b));
     }
     state._siftScansByHost = map;
     state._siftScansSrc = state.scans;
@@ -5014,6 +5150,166 @@
     }
   }
 
+  /** Sensible fleet presets — operators pick a vibe; expert knobs stay optional. */
+  function siftSensitivityPresets() {
+    const d = siftConfigDefaults();
+    return {
+      quiet: {
+        id: "quiet",
+        label: "Quiet",
+        hint: "Fewer alerts · larger clusters",
+        entropy_threshold: 5.2,
+        minority_cluster_ratio: 0.05,
+        dbscan_tolerance: 0.5,
+        dbscan_min_samples: 3,
+        file_rare_requires_risk: true,
+      },
+      balanced: {
+        id: "balanced",
+        label: "Balanced",
+        hint: "Recommended starting point",
+        entropy_threshold: d.entropy_threshold,
+        minority_cluster_ratio: d.minority_cluster_ratio,
+        dbscan_tolerance: d.dbscan_tolerance,
+        dbscan_min_samples: d.dbscan_min_samples,
+        file_rare_requires_risk: true,
+      },
+      strict: {
+        id: "strict",
+        label: "Strict",
+        hint: "More outliers · tighter clusters",
+        entropy_threshold: 3.8,
+        minority_cluster_ratio: 0.18,
+        dbscan_tolerance: 0.25,
+        dbscan_min_samples: 2,
+        file_rare_requires_risk: false,
+      },
+    };
+  }
+
+  function siftNear(a, b, tol = 0.051) {
+    return Math.abs(Number(a) - Number(b)) <= tol;
+  }
+
+  function siftDetectSensitivityPreset(cfg) {
+    const c = cfg || siftConfigDefaults();
+    const presets = siftSensitivityPresets();
+    for (const key of ["quiet", "balanced", "strict"]) {
+      const p = presets[key];
+      if (
+        siftNear(c.entropy_threshold, p.entropy_threshold, 0.15)
+        && siftNear(c.minority_cluster_ratio, p.minority_cluster_ratio, 0.03)
+        && siftNear(c.dbscan_tolerance, p.dbscan_tolerance, 0.04)
+        && Number(c.dbscan_min_samples) === Number(p.dbscan_min_samples)
+      ) {
+        return key;
+      }
+    }
+    return "custom";
+  }
+
+  function applySiftSensitivityPreset(id) {
+    ensureSiftConfigState();
+    const presets = siftSensitivityPresets();
+    const p = presets[id];
+    if (!p) return state._siftConfig;
+    state._siftConfig = {
+      ...state._siftConfig,
+      entropy_threshold: p.entropy_threshold,
+      minority_cluster_ratio: p.minority_cluster_ratio,
+      dbscan_tolerance: p.dbscan_tolerance,
+      dbscan_min_samples: p.dbscan_min_samples,
+      file_rare_requires_risk: p.file_rare_requires_risk,
+    };
+    state._siftConfigRaw = JSON.stringify(state._siftConfig, null, 2);
+    return state._siftConfig;
+  }
+
+  function siftNormalizeListEntries(raw) {
+    if (Array.isArray(raw)) {
+      return raw.map((s) => String(s || "").trim()).filter(Boolean);
+    }
+    return String(raw || "")
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function siftConfigList(field) {
+    ensureSiftConfigState();
+    const cfg = state._siftConfig || siftConfigDefaults();
+    return siftNormalizeListEntries(cfg[field] || []);
+  }
+
+  function siftSetConfigList(field, values) {
+    ensureSiftConfigState();
+    const seen = new Set();
+    const out = [];
+    for (const v of siftNormalizeListEntries(values)) {
+      const key = v.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(v);
+    }
+    state._siftConfig = { ...state._siftConfig, [field]: out };
+    state._siftConfigRaw = JSON.stringify(state._siftConfig, null, 2);
+    return out;
+  }
+
+  function siftAddConfigListEntries(field, raw) {
+    const next = [...siftConfigList(field), ...siftNormalizeListEntries(raw)];
+    return siftSetConfigList(field, next);
+  }
+
+  function siftRemoveConfigListEntry(field, value) {
+    const needle = String(value || "").toLowerCase();
+    return siftSetConfigList(
+      field,
+      siftConfigList(field).filter((v) => v.toLowerCase() !== needle)
+    );
+  }
+
+  function siftListEditorHtml({ field, title, hint, placeholder, suggestions, mono }) {
+    const items = siftConfigList(field);
+    const unusedSuggest = (suggestions || []).filter(
+      (s) => !items.some((x) => x.toLowerCase() === String(s).toLowerCase())
+    );
+    return `<div class="sift-list-editor" data-sift-list="${esc(field)}">
+      <div class="sift-list-editor-head">
+        <div>
+          <h5>${esc(title)}</h5>
+          <p class="muted">${esc(hint)}</p>
+        </div>
+        <span class="pill neutral">${items.length}</span>
+      </div>
+      <div class="sift-list-chips" role="list">
+        ${items.length
+          ? items.map((v) => `<span class="sift-list-chip${mono ? " mono" : ""}" role="listitem" title="${esc(v)}">
+              <span class="sift-list-chip-text">${esc(v)}</span>
+              <button type="button" class="sift-list-chip-x" data-sift-list-remove="${esc(field)}" data-value="${esc(v)}" aria-label="Remove ${esc(v)}">×</button>
+            </span>`).join("")
+          : `<span class="sift-list-empty muted">None yet — add below or pick a suggestion</span>`}
+      </div>
+      ${unusedSuggest.length ? `<div class="sift-list-suggest">
+        <span class="muted">Suggestions</span>
+        ${unusedSuggest.slice(0, 8).map((s) =>
+          `<button type="button" class="sift-list-suggest-btn${mono ? " mono" : ""}" data-sift-list-suggest="${esc(field)}" data-value="${esc(s)}">${esc(s)}</button>`
+        ).join("")}
+      </div>` : ""}
+      <div class="sift-list-add">
+        <input type="text" class="sift-list-input${mono ? " mono" : ""}" data-sift-list-input="${esc(field)}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false" />
+        <button type="button" class="btn primary tiny" data-sift-list-add="${esc(field)}">Add</button>
+      </div>
+      <details class="sift-list-bulk">
+        <summary>Paste many…</summary>
+        <textarea class="mono sift-list-bulk-ta" data-sift-list-bulk="${esc(field)}" rows="3" placeholder="One per line (or comma-separated)">${esc(items.join("\n"))}</textarea>
+        <div class="toolbar" style="margin-top:0.35rem">
+          <button type="button" class="btn ghost tiny" data-sift-list-apply-bulk="${esc(field)}">Replace list</button>
+        </div>
+      </details>
+    </div>`;
+  }
+
   function readSiftConfigFromForm() {
     ensureSiftConfigState();
     const base = { ...(state._siftConfig || siftConfigDefaults()) };
@@ -5027,11 +5323,6 @@
       const el = document.getElementById(id);
       return el ? !!el.checked : fallback;
     };
-    const lines = (id) => {
-      const el = document.getElementById(id);
-      if (!el) return undefined;
-      return String(el.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
-    };
     base.entropy_threshold = num("siftCfgEntropy", base.entropy_threshold);
     base.minority_cluster_ratio = num("siftCfgMinority", base.minority_cluster_ratio);
     base.dbscan_tolerance = num("siftCfgEps", base.dbscan_tolerance);
@@ -5042,23 +5333,13 @@
     base.exclude_init_children = bool("siftCfgExInit", !!base.exclude_init_children);
     base.file_rare_requires_risk = bool("siftCfgRareRisk", !!base.file_rare_requires_risk);
     base.file_fleet_baseline_fingerprint_enabled = bool("siftCfgBaseline", !!base.file_fleet_baseline_fingerprint_enabled);
-    const sus = lines("siftCfgSuspicious");
-    if (sus) base.suspicious_path_patterns = sus;
-    const roots = lines("siftCfgRootProcs");
-    if (roots) base.common_root_processes = roots;
-    const wl = lines("siftCfgWhitelist");
-    if (wl) base.whitelisted_path_patterns = wl;
-    const rawEl = $("#siftCfgRaw");
-    if (rawEl) {
-      try {
-        const parsed = JSON.parse(rawEl.value || "{}");
-        Object.assign(base, parsed);
-        state._siftConfigRaw = rawEl.value;
-      } catch (_) {
-        /* keep form fields */
-      }
-    }
+    // Path / process lists are edited via chip UI and already live on state._siftConfig.
+    // Raw JSON is applied only via "Apply JSON" so it cannot clobber chip edits on Save.
+    base.suspicious_path_patterns = siftNormalizeListEntries(base.suspicious_path_patterns);
+    base.whitelisted_path_patterns = siftNormalizeListEntries(base.whitelisted_path_patterns);
+    base.common_root_processes = siftNormalizeListEntries(base.common_root_processes);
     state._siftConfig = base;
+    state._siftConfigRaw = JSON.stringify(base, null, 2);
     return base;
   }
 
@@ -5476,56 +5757,175 @@
     const running = !!state._siftProgress;
     const activeRunId = last?.run_id || "";
 
+    const sensActive = siftDetectSensitivityPreset(cfg);
+    const sensPresets = siftSensitivityPresets();
+    const profileName = (profiles.find((p) => p.id === selectedCfgId)?.name) || "Unsaved";
     const configPanel = `
-      <section class="panel ml-card">
+      <section class="panel ml-card sift-config-panel">
         <div class="panel-head">
-          <h3>Detection config</h3>
-          <span class="muted">${esc((profiles.find((p) => p.id === selectedCfgId)?.name) || "default")} · IronSift</span>
+          <div>
+            <h3>Detection</h3>
+            <p class="muted findings-sub">Pick a sensitivity, toggle what to flag, save a profile when it works.</p>
+          </div>
+          <span class="pill neutral" title="Active profile">${esc(profileName)}</span>
         </div>
-        <div class="ml-panel-body">
-          <div class="toolbar ml-toolbar-wrap" style="margin-bottom:0.65rem">
-            <select id="siftProfileSelect" class="ml-select" title="Saved profile">
-              <option value="">Default / unsaved</option>
-              ${profiles.map((p) => `<option value="${esc(p.id)}" ${selectedCfgId === p.id ? "selected" : ""}>${esc(p.name)}${p.is_selected ? " ★" : ""}</option>`).join("")}
-            </select>
-            <button type="button" class="btn ghost" id="siftCfgUseProfile">Use</button>
-            <button type="button" class="btn ghost" id="siftCfgSaveActive">Save</button>
-            <button type="button" class="btn ghost" id="siftCfgSaveAs">Save as…</button>
-            <button type="button" class="btn ghost" id="siftCfgDelete" ${selectedCfgId ? "" : "disabled"}>Delete</button>
-            <button type="button" class="btn ghost" id="siftCfgReset">Defaults</button>
+        <div class="ml-panel-body sift-config-body">
+          <div class="sift-config-profile">
+            <label class="sift-config-profile-pick">Profile
+              <select id="siftProfileSelect" class="ml-select" title="Saved profile">
+                <option value="">Unsaved / default</option>
+                ${profiles.map((p) => `<option value="${esc(p.id)}" ${selectedCfgId === p.id ? "selected" : ""}>${esc(p.name)}${p.is_selected ? " · active" : ""}</option>`).join("")}
+              </select>
+            </label>
+            <div class="sift-config-profile-actions">
+              <button type="button" class="btn primary tiny" id="siftCfgSaveActive">Save</button>
+              <button type="button" class="btn ghost tiny" id="siftCfgSaveAs">Save as…</button>
+              <button type="button" class="btn ghost tiny" id="siftCfgDelete" ${selectedCfgId ? "" : "disabled"}>Delete</button>
+              <button type="button" class="btn ghost tiny" id="siftCfgReset">Reset</button>
+            </div>
           </div>
-          <div class="sift-config-fields">
-            <label>Entropy<input id="siftCfgEntropy" type="number" step="0.1" value="${esc(String(cfg.entropy_threshold ?? 4.5))}" /></label>
-            <label>Minority ratio<input id="siftCfgMinority" type="number" step="0.01" min="0" max="1" value="${esc(String(cfg.minority_cluster_ratio ?? 0.1))}" /></label>
-            <label>DBSCAN ε<input id="siftCfgEps" type="number" step="0.01" value="${esc(String(cfg.dbscan_tolerance ?? 0.35))}" /></label>
-            <label>Min samples<input id="siftCfgMinSamples" type="number" min="1" step="1" value="${esc(String(cfg.dbscan_min_samples ?? 2))}" /></label>
-            <label class="sift-check"><input id="siftCfgNormalize" type="checkbox" ${cfg.normalize_features !== false ? "checked" : ""} /> Normalize</label>
-            <label class="sift-check"><input id="siftCfgExKernel" type="checkbox" ${cfg.exclude_kernel_threads !== false ? "checked" : ""} /> Skip kernel threads</label>
-            <label class="sift-check"><input id="siftCfgFlagRoot" type="checkbox" ${cfg.flag_unexpected_root !== false ? "checked" : ""} /> Flag unexpected root</label>
-            <label class="sift-check"><input id="siftCfgExInit" type="checkbox" ${cfg.exclude_init_children ? "checked" : ""} /> Skip init children</label>
-            <label class="sift-check"><input id="siftCfgRareRisk" type="checkbox" ${cfg.file_rare_requires_risk !== false ? "checked" : ""} /> Rare needs risk</label>
-            <label class="sift-check"><input id="siftCfgBaseline" type="checkbox" ${cfg.file_fleet_baseline_fingerprint_enabled ? "checked" : ""} /> Fleet baseline</label>
-          </div>
-          <details class="ml-details" id="siftCfgAdvanced">
-            <summary>Advanced paths &amp; raw JSON</summary>
-            <div class="sift-config-lists">
-              <label>Suspicious path patterns
-                <textarea id="siftCfgSuspicious" rows="4" class="mono">${esc((cfg.suspicious_path_patterns || []).join("\n"))}</textarea>
+
+          <div class="sift-config-section">
+            <div class="sift-config-section-head">
+              <h4>Sensitivity</h4>
+              <span class="muted">How aggressive clustering should be</span>
+            </div>
+            <div class="sift-sens-grid" role="radiogroup" aria-label="Sensitivity">
+              ${["quiet", "balanced", "strict"].map((id) => {
+                const p = sensPresets[id];
+                const on = sensActive === id;
+                return `<button type="button" class="sift-sens-card${on ? " is-active" : ""}" data-sift-sens="${esc(id)}" aria-pressed="${on}">
+                  <span class="sift-sens-label">${esc(p.label)}</span>
+                  <span class="sift-sens-hint">${esc(p.hint)}</span>
+                </button>`;
+              }).join("")}
+              <button type="button" class="sift-sens-card sift-sens-card--custom${sensActive === "custom" ? " is-active" : ""}" data-sift-sens="custom" aria-pressed="${sensActive === "custom"}" ${sensActive === "custom" ? "" : "disabled"} title="Edited via clustering knobs">
+                <span class="sift-sens-label">Custom</span>
+                <span class="sift-sens-hint">${sensActive === "custom" ? "Manual values in use" : "Appears when you edit knobs"}</span>
+              </button>
+            </div>
+            <div class="sift-knob-grid">
+              <label class="sift-knob" title="High-entropy args threshold (lower = more sensitive)">
+                <span class="sift-knob-label">Entropy</span>
+                <input id="siftCfgEntropy" type="number" step="0.1" min="0" value="${esc(String(cfg.entropy_threshold ?? 4.5))}" />
+                <span class="sift-knob-hint">Arg entropy cutoff</span>
               </label>
-              <label>Common root processes
-                <textarea id="siftCfgRootProcs" rows="4" class="mono">${esc((cfg.common_root_processes || []).join("\n"))}</textarea>
+              <label class="sift-knob" title="Max share of hosts in a minority cluster before flagging">
+                <span class="sift-knob-label">Minority ratio</span>
+                <input id="siftCfgMinority" type="number" step="0.01" min="0" max="1" value="${esc(String(cfg.minority_cluster_ratio ?? 0.1))}" />
+                <span class="sift-knob-hint">Small-cluster cutoff</span>
               </label>
-              <label>Whitelisted path patterns
-                <textarea id="siftCfgWhitelist" rows="4" class="mono">${esc((cfg.whitelisted_path_patterns || []).join("\n"))}</textarea>
+              <label class="sift-knob" title="DBSCAN neighborhood radius ε (lower = tighter clusters)">
+                <span class="sift-knob-label">DBSCAN ε</span>
+                <input id="siftCfgEps" type="number" step="0.01" min="0" value="${esc(String(cfg.dbscan_tolerance ?? 0.35))}" />
+                <span class="sift-knob-hint">Cluster radius</span>
+              </label>
+              <label class="sift-knob" title="Minimum neighbors for a DBSCAN core point">
+                <span class="sift-knob-label">Min samples</span>
+                <input id="siftCfgMinSamples" type="number" min="1" step="1" value="${esc(String(cfg.dbscan_min_samples ?? 2))}" />
+                <span class="sift-knob-hint">Core-point size</span>
               </label>
             </div>
+          </div>
+
+          <div class="sift-config-section">
+            <div class="sift-config-section-head">
+              <h4>What to flag</h4>
+              <span class="muted">On by default for a sane first run</span>
+            </div>
+            <div class="sift-toggle-grid">
+              <label class="sift-toggle">
+                <input id="siftCfgFlagRoot" type="checkbox" ${cfg.flag_unexpected_root !== false ? "checked" : ""} />
+                <span>
+                  <strong>Unexpected root processes</strong>
+                  <em>Root outside the common allow-list</em>
+                </span>
+              </label>
+              <label class="sift-toggle">
+                <input id="siftCfgExKernel" type="checkbox" ${cfg.exclude_kernel_threads !== false ? "checked" : ""} />
+                <span>
+                  <strong>Ignore kernel threads</strong>
+                  <em>Skip kthreadd / bracketed names</em>
+                </span>
+              </label>
+              <label class="sift-toggle">
+                <input id="siftCfgRareRisk" type="checkbox" ${cfg.file_rare_requires_risk !== false ? "checked" : ""} />
+                <span>
+                  <strong>Rare files need a risk hit</strong>
+                  <em>Cuts noise from unique-but-benign paths</em>
+                </span>
+              </label>
+              <label class="sift-toggle">
+                <input id="siftCfgBaseline" type="checkbox" ${cfg.file_fleet_baseline_fingerprint_enabled ? "checked" : ""} />
+                <span>
+                  <strong>Fleet baseline fingerprints</strong>
+                  <em>Optional · heavier, better for large fleets</em>
+                </span>
+              </label>
+              <label class="sift-toggle">
+                <input id="siftCfgExInit" type="checkbox" ${cfg.exclude_init_children ? "checked" : ""} />
+                <span>
+                  <strong>Skip init children</strong>
+                  <em>Quieter on systemd-heavy hosts</em>
+                </span>
+              </label>
+              <label class="sift-toggle">
+                <input id="siftCfgNormalize" type="checkbox" ${cfg.normalize_features !== false ? "checked" : ""} />
+                <span>
+                  <strong>Normalize features</strong>
+                  <em>Keep on unless comparing raw vectors</em>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div class="sift-config-section">
+            <div class="sift-config-section-head">
+              <h4>Paths &amp; allow-lists</h4>
+              <span class="muted">Add chips · Enter to commit · paste many if needed</span>
+            </div>
+            <div class="sift-config-lists">
+              ${siftListEditorHtml({
+                field: "suspicious_path_patterns",
+                title: "Suspicious paths",
+                hint: "Regex/path fragments that raise risk when matched",
+                placeholder: "/tmp/ or /home/[^/]+/\\.",
+                mono: true,
+                suggestions: ["/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/", "^\\./", "/\\.cache/"],
+              })}
+              ${siftListEditorHtml({
+                field: "whitelisted_path_patterns",
+                title: "Whitelisted paths",
+                hint: "Never treat these as suspicious (even if rare)",
+                placeholder: "/usr/bin/ or /opt/myapp/",
+                mono: true,
+                suggestions: ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/opt/"],
+              })}
+              ${siftListEditorHtml({
+                field: "common_root_processes",
+                title: "Common root processes",
+                hint: "Expected root binaries — others may be flagged",
+                placeholder: "sshd",
+                mono: true,
+                suggestions: ["systemd", "init", "sshd", "cron", "crond", "dockerd", "containerd", "kubelet", "rsyslogd"],
+              })}
+            </div>
+          </div>
+
+          <details class="ml-details sift-config-expert" id="siftCfgAdvanced">
+            <summary>Raw JSON</summary>
+            <p class="muted sift-config-expert-lead">Full detection config. Apply replaces the form — use only if you know the schema.</p>
             <label class="ml-block-label">Raw JSON
-              <textarea id="siftCfgRaw" rows="10" class="mono">${esc(state._siftConfigRaw || "")}</textarea>
+              <textarea id="siftCfgRaw" rows="8" class="mono">${esc(state._siftConfigRaw || "")}</textarea>
             </label>
             <div class="toolbar" style="margin-top:0.45rem">
-              <button type="button" class="btn ghost" id="siftCfgApplyRaw">Apply JSON → form</button>
+              <button type="button" class="btn ghost tiny" id="siftCfgApplyRaw">Apply JSON</button>
             </div>
           </details>
+
+          <div class="sift-config-foot">
+            <p class="muted">Tip: start with <strong>Balanced</strong>, run on a tagged scan set, then tighten to Strict only if noise is low.</p>
+          </div>
         </div>
       </section>`;
 
@@ -5717,7 +6117,7 @@
           <div class="ml-hero-copy">
             <p class="ml-eyebrow">Fleet analytics</p>
             <h2>Fleet Sift</h2>
-            <p class="muted">TF‑IDF + DBSCAN across the fleet — configure detection, scope hosts, then hunt outliers.</p>
+            <p class="muted">Spot fleet outliers with IronSift — set sensitivity, scope hosts, run, then triage.</p>
           </div>
           <div class="ml-hero-actions">
             ${tab === "run" ? `
@@ -6176,44 +6576,134 @@
       });
     }
 
-    const useProf = $("#siftCfgUseProfile");
-    if (useProf) {
-      useProf.addEventListener("click", async () => {
-        const id = $("#siftProfileSelect")?.value;
-        if (!id) {
-          toast("Pick a saved profile first");
-          return;
-        }
-        try {
-          const res = await api(`/v1/sift/detection-configs/${encodeURIComponent(id)}/select`, {
-            method: "POST",
-            body: {},
-          });
-          state._siftSelectedConfigId = id;
-          state._siftConfig = res.config || state._siftConfig;
-          state._siftConfigRaw = JSON.stringify(state._siftConfig, null, 2);
-          await refreshSiftDetectionConfigs();
-          toast("Profile selected");
-          render();
-        } catch (err) {
-          toast(err.message || "Select failed");
-        }
+    $$("[data-sift-sens]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        const id = btn.getAttribute("data-sift-sens");
+        if (!id || id === "custom") return;
+        readSiftConfigFromForm();
+        applySiftSensitivityPreset(id);
+        toast(`Sensitivity → ${siftSensitivityPresets()[id]?.label || id}`);
+        render();
       });
-    }
+    });
+
+    // Keep toggles / lists in state without a full remount on every keystroke.
+    [
+      "siftCfgFlagRoot", "siftCfgExKernel", "siftCfgRareRisk", "siftCfgBaseline",
+      "siftCfgExInit", "siftCfgNormalize",
+    ].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener("change", () => {
+        readSiftConfigFromForm();
+      });
+    });
+    const commitSiftListInput = (field, inputEl) => {
+      const raw = inputEl?.value || "";
+      if (!String(raw).trim()) return false;
+      const before = siftConfigList(field).length;
+      siftAddConfigListEntries(field, raw);
+      const added = siftConfigList(field).length - before;
+      if (inputEl) inputEl.value = "";
+      if (added <= 0) toast("Already in the list");
+      render();
+      const again = document.querySelector(`[data-sift-list-input="${CSS.escape(field)}"]`);
+      if (again) again.focus();
+      return added > 0;
+    };
+
+    $$("[data-sift-list-add]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const field = btn.getAttribute("data-sift-list-add");
+        if (!field) return;
+        const input = document.querySelector(`[data-sift-list-input="${CSS.escape(field)}"]`);
+        commitSiftListInput(field, input);
+      });
+    });
+    $$("[data-sift-list-input]").forEach((input) => {
+      input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        const field = input.getAttribute("data-sift-list-input");
+        if (field) commitSiftListInput(field, input);
+      });
+      input.addEventListener("paste", (e) => {
+        const text = e.clipboardData?.getData("text") || "";
+        if (!/[\n,;]/.test(text)) return;
+        e.preventDefault();
+        const field = input.getAttribute("data-sift-list-input");
+        if (!field) return;
+        siftAddConfigListEntries(field, text);
+        input.value = "";
+        render();
+      });
+    });
+    $$("[data-sift-list-remove]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const field = btn.getAttribute("data-sift-list-remove");
+        const value = btn.getAttribute("data-value");
+        if (!field || value == null) return;
+        siftRemoveConfigListEntry(field, value);
+        render();
+      });
+    });
+    $$("[data-sift-list-suggest]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const field = btn.getAttribute("data-sift-list-suggest");
+        const value = btn.getAttribute("data-value");
+        if (!field || value == null) return;
+        siftAddConfigListEntries(field, value);
+        render();
+      });
+    });
+    $$("[data-sift-list-apply-bulk]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const field = btn.getAttribute("data-sift-list-apply-bulk");
+        if (!field) return;
+        const ta = document.querySelector(`[data-sift-list-bulk="${CSS.escape(field)}"]`);
+        siftSetConfigList(field, ta?.value || "");
+        toast("List updated");
+        render();
+      });
+    });
+
+    ["siftCfgEntropy", "siftCfgMinority", "siftCfgEps", "siftCfgMinSamples"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener("change", () => {
+        readSiftConfigFromForm();
+        state._siftConfigRaw = JSON.stringify(state._siftConfig, null, 2);
+        render();
+      });
+    });
 
     const profSel = $("#siftProfileSelect");
     if (profSel) {
       profSel.addEventListener("change", async () => {
         const id = profSel.value;
         state._siftSelectedConfigId = id || "";
-        if (!id) return;
+        if (!id) {
+          render();
+          return;
+        }
+        const label = (state._siftProfiles || []).find((p) => p.id === id)?.name || id;
         try {
           const detail = await api(`/v1/sift/detection-configs/${encodeURIComponent(id)}`);
           if (detail.config) {
             state._siftConfig = detail.config;
             state._siftConfigRaw = JSON.stringify(detail.config, null, 2);
-            render();
           }
+          // Selecting a profile also activates it for the next run.
+          await api(`/v1/sift/detection-configs/${encodeURIComponent(id)}/select`, {
+            method: "POST",
+            body: {},
+          });
+          await refreshSiftDetectionConfigs();
+          toast(`Using profile “${label}”`);
+          render();
         } catch (err) {
           toast(err.message || "Failed to load profile");
         }
@@ -9571,6 +10061,26 @@
             filesCount += res.summary?.files_appended || 0;
             if (res.scan_id) scanId = res.scan_id;
           }
+        }
+        // Chunked uploads set create_scan only on the last batch. If that failed
+        // (or never ran), force a tiny append with create_scan so Imports/history exist.
+        if (hostId && !scanId && opts.create_scan !== false) {
+          try {
+            const res = await api(`/v1/hosts/${encodeURIComponent(hostId)}/ingest/import`, {
+              method: "POST",
+              body: {
+                path: null,
+                recursive: false,
+                kind: opts.kind || "auto",
+                files: [],
+                replace: false,
+                create_scan: true,
+                virtual_agent_id: opts.virtual_agent_id || null,
+                scan_tags: opts.scan_tags || null,
+              },
+            });
+            if (res.scan_id) scanId = res.scan_id;
+          } catch (_) {}
         }
         if (row?.error) {
           hostsSkipped += 1;
@@ -13203,16 +13713,24 @@
         </form>
         ${!users.length ? `<div class="empty">No users loaded</div>` : `
           <table class="data"><thead><tr>
-            <th>User</th><th>Role</th><th>MFA</th><th></th>
+            <th>User</th><th>Role</th><th>Status</th><th>MFA</th><th></th>
           </tr></thead><tbody>
-            ${users.map((x) => `<tr>
+            ${users.map((x) => {
+              const self = x.id === u.id;
+              const suspended = !!x.suspended;
+              return `<tr class="${suspended ? "row-muted" : ""}">
               <td>${esc(x.username)}</td>
               <td>${esc(x.role)}</td>
+              <td>${suspended ? `<span class="tag warn">suspended</span>` : `<span class="tag">active</span>`}</td>
               <td>${x.totp_enabled || x.webauthn_enabled
                 ? [x.totp_enabled ? "TOTP" : null, x.webauthn_enabled ? "YubiKey" : null].filter(Boolean).join(" + ")
                 : "off"}</td>
-              <td><button type="button" class="btn ghost tiny" data-del-user="${esc(x.id)}" ${x.id === u.id ? "disabled" : ""}>Delete</button></td>
-            </tr>`).join("")}
+              <td class="form-actions" style="margin:0;gap:0.35rem;justify-content:flex-end">
+                <button type="button" class="btn ghost tiny" data-suspend-user="${esc(x.id)}" data-suspend="${suspended ? "0" : "1"}" ${self ? "disabled title=\"Cannot suspend your own account\"" : ""}>${suspended ? "Unsuspend" : "Suspend"}</button>
+                <button type="button" class="btn ghost tiny" data-del-user="${esc(x.id)}" ${self ? "disabled" : ""}>Delete</button>
+              </td>
+            </tr>`;
+            }).join("")}
           </tbody></table>`}
       </section>`;
   }
@@ -13532,6 +14050,26 @@
       } catch (err) {
         toast(err.message);
       }
+    });
+    $$("[data-suspend-user]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-suspend-user");
+        const suspend = btn.getAttribute("data-suspend") === "1";
+        if (!id) return;
+        const label = suspend ? "Suspend this account? They keep existing, but cannot sign in." : "Unsuspend this account?";
+        if (!confirm(label)) return;
+        try {
+          await api(`/v1/auth/users/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: { suspended: suspend },
+          });
+          toast(suspend ? "User suspended" : "User unsuspended");
+          await loadAuthUsers();
+          render();
+        } catch (err) {
+          toast(err.message);
+        }
+      });
     });
     $$("[data-del-user]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -15332,16 +15870,7 @@ title_contains = "Custom rule"
       const st = hostStatus(h);
       const agent = hostAgentInfo(h);
       const findings = pack.findings || [];
-      const hostScans = (state.scans || [])
-        .filter((s) => {
-          const hid = s.job?.host_id || s.meta?.host_id;
-          return hid && String(hid) === String(id);
-        })
-        .sort((a, b) => {
-          const ta = String(b.meta?.finished_at || b.job?.created_at || b.job?.id || "");
-          const tb = String(a.meta?.finished_at || a.job?.created_at || a.job?.id || "");
-          return ta.localeCompare(tb);
-        });
+      const hostScans = hostScansFor(id);
       const histKeep = h.labels?.scan_history || h.labels?.scan_history_per_host
         || state.settings?.effective?.scan_history_per_host || 10;
       const hostHash = `#host/${encodeURIComponent(h.id)}`;
@@ -15349,15 +15878,24 @@ title_contains = "Custom rule"
       const virt = isVirtualHost(h);
       if (!state._hostDetailScanByHost) state._hostDetailScanByHost = {};
       const defaultScanId = String(hostScans[0]?.job?.id || hostScans[0]?.meta?.scan_id || "");
+      const remembered = String(state._hostDetailScanByHost[id] || "");
+      // Drop stale scan ids (purged history / rebuilt snapshots) so virtual hosts
+      // can fall back to latest ingest instead of an empty selected scan.
+      const rememberedOk = remembered
+        && hostScans.some((s) => String(s.job?.id || s.meta?.scan_id || "") === remembered);
+      if (remembered && !rememberedOk) {
+        delete state._hostDetailScanByHost[id];
+      }
       if (!state._hostDetailScanByHost[id] && defaultScanId) {
         state._hostDetailScanByHost[id] = defaultScanId;
       }
       state._hostDetailScanId = state._hostDetailScanByHost[id] || defaultScanId || "";
-      const scanQ = hostInventoryScanQuery({ scanId: state._hostDetailScanId });
+      // Summary counts: prefer cheap count_only (avoids pulling 50k file rows).
+      const countQ = `${hostInventoryScanQuery({ scanId: state._hostDetailScanId })}&count_only=true`;
       const [procPack, filePack, connPack] = await Promise.all([
-        api(`/v1/hosts/${id}/processes?${scanQ}`).catch(() => null),
-        api(`/v1/hosts/${id}/files?${scanQ}`).catch(() => null),
-        api(`/v1/hosts/${id}/connections?${scanQ}`).catch(() => null),
+        api(`/v1/hosts/${id}/processes?${countQ}`).catch(() => null),
+        api(`/v1/hosts/${id}/files?${countQ}`).catch(() => null),
+        api(`/v1/hosts/${id}/connections?${countQ}`).catch(() => null),
       ]);
       const headSub = virt
         ? `<span class="tag host-agent-tag host-agent-tag--virtual">${esc(agent.title)}</span>${
@@ -15502,51 +16040,93 @@ title_contains = "Custom rule"
           <div id="hostConnectionsPane"><div class="empty">Loading…</div></div>
         </div>
         <div data-host-pane="scans" class="hidden">
-          <p class="muted host-pane-lead">
-            ${virt
-              ? `Import snapshots for this virtual agent (keep=${esc(String(histKeep))}). Each Update/import with “Record a scan snapshot” adds a row here.`
-              : `Retained finished scans for this host (keep=${esc(String(histKeep))}). Active jobs are always listed.`}
-          </p>
-          ${!hostScans.length ? `<div class="empty">${virt
-            ? `No import scans yet — use <strong>Update</strong> and keep “Record a scan snapshot” checked.`
-            : `No scan history for this host yet.`}</div>` : `
-          <table class="data scan-history-table"><thead><tr>
-            <th>When</th><th>Scan</th><th>Set</th><th>Tags</th><th>State</th><th>Coverage</th><th>Findings</th><th></th>
-          </tr></thead><tbody>
-            ${hostScans.map((s) => {
-              const j = s.job || {};
-              const m = s.meta || {};
-              const sid = j.id || m.scan_id || "";
-              const fired = m.fired ?? (s.findings || []).length;
-              const applicable = m.applicable_checks ?? "—";
-              const when = scanWhen(s);
-              const href = sid ? `#/scans/${encodeURIComponent(sid)}` : "#";
-              const dur = m.duration_ms != null ? `${Number(m.duration_ms).toLocaleString()} ms` : "";
-              const setLabel = j.check_set || (m.probe_version === "virtual-import" ? "virtual-import" : "—");
-              const stateLabel = j.state || (m.outcome ? String(m.outcome).toLowerCase() : "—");
-              return `<tr class="scan-history-row" data-open-scan="${esc(sid)}">
-                <td>
-                  <div class="mono">${esc(fmtWhen(when))}</div>
-                  ${dur ? `<div class="muted" style="font-size:0.72rem">${esc(dur)}</div>` : ""}
-                </td>
-                <td class="mono"><a href="${esc(href)}" data-open-scan="${esc(sid)}">${esc(shortId(sid))}</a></td>
-                <td>${esc(setLabel)}</td>
-                <td>${formatScanTags(m.tags)}</td>
-                <td><span class="pill neutral">${esc(stateLabel)}</span></td>
-                <td class="mono">${esc(String(fired))}/${esc(String(applicable))}</td>
-                <td>${(s.findings || []).length}</td>
-                <td class="row-actions">
-                  <button type="button" class="btn ghost tiny" data-use-inventory-scan="${esc(sid)}" title="Show Processes / Files / Connections from this scan">Use for inventory</button>
-                  <button type="button" class="btn primary tiny" data-open-scan="${esc(sid)}">View scan</button>
-                </td>
-              </tr>`;
-            }).join("")}
-          </tbody></table>`}
-          <div class="form-actions host-detail-actions">
-            ${virt
-              ? `<button type="button" class="btn primary" data-feed-virtual="${esc(h.id)}" data-feed-name="${esc(h.display_name || "")}">Update</button>`
-              : `<button class="btn primary" data-scan-host="${esc(h.id)}">Scan now</button>`}
-            <button class="btn ghost" data-goto="scans">All scans</button>
+          <div class="import-hist">
+            <div class="import-hist-head">
+              <div class="import-hist-title">
+                <strong>${virt ? "Import snapshots" : "Scan history"}</strong>
+                <span class="muted">${hostScans.length} / ${esc(String(histKeep))} retained</span>
+              </div>
+              <p class="import-hist-lead muted">
+                ${virt
+                  ? `Each Update with “Record a scan snapshot” adds one here.`
+                  : `Finished scans for this host. Active jobs always appear.`}
+                ${hostScans.length > 1
+                  ? ` Drag the handle or use ↑ / ↓ when finished times are wrong.`
+                  : ""}
+              </p>
+            </div>
+            ${!hostScans.length ? `<div class="empty">${virt
+              ? `No import scans yet — use <strong>Update</strong> and keep “Record a scan snapshot” checked.`
+              : `No scan history for this host yet.`}</div>` : `
+            <div class="import-hist-axis muted" aria-hidden="true">
+              <span>newer</span><span class="import-hist-axis-line"></span><span>older</span>
+            </div>
+            <div class="import-hist-list" id="hostScanOrderBody" role="list">
+              ${hostScans.map((s, idx) => {
+                const j = s.job || {};
+                const m = s.meta || {};
+                const sid = String(j.id || m.scan_id || "");
+                const fired = m.fired ?? (s.findings || []).length;
+                const applicable = m.applicable_checks ?? null;
+                const inv = scanInventorySummary(m) || {};
+                const when = scanWhen(s);
+                const href = sid ? `#/scans/${encodeURIComponent(sid)}` : "#";
+                const dur = m.duration_ms != null ? fmtDuration(m.duration_ms) : "";
+                const setLabel = j.check_set || (m.probe_version === "virtual-import" ? "virtual-import" : "scan");
+                const stateLabel = j.state || (m.outcome ? String(m.outcome).toLowerCase() : "—");
+                const canReorder = hostScans.length > 1 && !!sid;
+                const selected = sid && sid === String(state._hostDetailScanId || "");
+                const tags = Array.isArray(m.tags) ? m.tags.filter(Boolean) : [];
+                const findingN = (s.findings || []).length;
+                const procN = inv.processes_in_scan ?? inv.processes;
+                const fileN = inv.files_in_scan ?? inv.files;
+                return `<article class="import-hist-card${canReorder ? " import-hist-card--draggable" : ""}${selected ? " is-selected" : ""}${m.display_order != null ? " is-manual" : ""}"
+                    role="listitem"
+                    data-open-scan="${esc(sid)}"
+                    data-scan-id="${esc(sid)}"
+                    ${canReorder ? `draggable="true"` : ""}>
+                  <div class="import-hist-order" data-no-open-scan>
+                    <span class="scan-drag-handle" title="${canReorder ? "Drag to reorder" : ""}" aria-hidden="true">⠿</span>
+                    <button type="button" class="btn ghost tiny scan-order-btn" data-scan-move="up" data-scan-id="${esc(sid)}" ${!canReorder || idx === 0 ? "disabled" : ""} title="Move earlier (newer)">↑</button>
+                    <span class="import-hist-idx mono">#${idx + 1}</span>
+                    <button type="button" class="btn ghost tiny scan-order-btn" data-scan-move="down" data-scan-id="${esc(sid)}" ${!canReorder || idx >= hostScans.length - 1 ? "disabled" : ""} title="Move later (older)">↓</button>
+                  </div>
+                  <div class="import-hist-body">
+                    <div class="import-hist-main">
+                      <div class="import-hist-when">
+                        <span class="mono">${esc(fmtWhen(when))}</span>
+                        ${dur ? `<span class="muted">· ${esc(dur)}</span>` : ""}
+                        ${m.display_order != null ? `<span class="tag warn" title="Position set manually">manual order</span>` : ""}
+                        ${selected ? `<span class="tag" title="Feeds Processes / Files / Connections">inventory</span>` : ""}
+                      </div>
+                      <div class="import-hist-id">
+                        <a class="mono finding-link" href="${esc(href)}" data-open-scan="${esc(sid)}">${esc(shortId(sid))}</a>
+                        <span class="pill neutral">${esc(stateLabel)}</span>
+                        <span class="muted">${esc(setLabel)}</span>
+                      </div>
+                      ${tags.length ? `<div class="import-hist-tags">${formatScanTags(tags)}</div>` : ""}
+                      <div class="import-hist-stats muted">
+                        <span>${findingN} finding${findingN === 1 ? "" : "s"}</span>
+                        <span>·</span>
+                        <span>coverage ${esc(String(fired))}${applicable != null ? `/${esc(String(applicable))}` : ""}</span>
+                        ${procN != null ? `<span>·</span><span>${esc(String(procN))} procs</span>` : ""}
+                        ${fileN != null ? `<span>·</span><span>${esc(String(fileN))} files</span>` : ""}
+                      </div>
+                    </div>
+                    <div class="import-hist-actions" data-no-open-scan>
+                      <button type="button" class="btn ghost tiny" data-use-inventory-scan="${esc(sid)}" title="Show Processes / Files / Connections from this ${virt ? "import" : "scan"}">${selected ? "Using for inventory" : "Use for inventory"}</button>
+                      <button type="button" class="btn primary tiny" data-open-scan="${esc(sid)}">View</button>
+                    </div>
+                  </div>
+                </article>`;
+              }).join("")}
+            </div>`}
+            <div class="form-actions host-detail-actions">
+              ${virt
+                ? `<button type="button" class="btn primary" data-feed-virtual="${esc(h.id)}" data-feed-name="${esc(h.display_name || "")}">Update</button>`
+                : `<button class="btn primary" data-scan-host="${esc(h.id)}">Scan now</button>`}
+              <button class="btn ghost" data-goto="scans">All scans</button>
+            </div>
           </div>
         </div>
         <div data-host-pane="scanlog" class="hidden">
@@ -15758,11 +16338,122 @@ title_contains = "Custom rule"
           $$("[data-host-pane]").forEach((p) => {
             p.classList.toggle("hidden", p.getAttribute("data-host-pane") !== btn.dataset.hostTab);
           });
+          state._hostDetailTab = btn.dataset.hostTab || "summary";
           if (btn.dataset.hostTab === "processes") loadHostProcesses(h.id, hostInvOpts());
           if (btn.dataset.hostTab === "files") loadHostFiles(h.id, hostInvOpts());
           if (btn.dataset.hostTab === "connections") loadHostConnections(h.id, hostInvOpts());
         });
       });
+      const preferTab = state._hostDetailTab || "summary";
+      if (preferTab && preferTab !== "summary") {
+        const tabBtn = $$("[data-host-tab]").find((b) => b.getAttribute("data-host-tab") === preferTab);
+        if (tabBtn) tabBtn.click();
+      }
+      const applyHostScanOrder = async (orderedIds) => {
+        await persistHostScanOrder(h.id, orderedIds);
+        state._hostDetailTab = "scans";
+        toast("Scan order updated");
+        await openHostById(h.id, { skipView: true });
+      };
+      $$("[data-scan-move]", $("#drawerBody")).forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const sid = btn.getAttribute("data-scan-id") || "";
+          const dir = btn.getAttribute("data-scan-move");
+          if (!sid || (dir !== "up" && dir !== "down")) return;
+          const ordered = hostScansFor(h.id)
+            .map((s) => String(s.job?.id || s.meta?.scan_id || ""))
+            .filter(Boolean);
+          const idx = ordered.indexOf(sid);
+          if (idx < 0) return;
+          const swapWith = dir === "up" ? idx - 1 : idx + 1;
+          if (swapWith < 0 || swapWith >= ordered.length) return;
+          const next = ordered.slice();
+          const tmp = next[idx];
+          next[idx] = next[swapWith];
+          next[swapWith] = tmp;
+          btn.disabled = true;
+          try {
+            await applyHostScanOrder(next);
+          } catch (err) {
+            toast(err.message || "Could not reorder scans");
+            btn.disabled = false;
+          }
+        });
+      });
+      // Mouse / pointer drag-and-drop reorder for import / scan history cards.
+      const scanOrderBody = $("#hostScanOrderBody");
+      if (scanOrderBody && hostScans.length > 1) {
+        let dragSid = "";
+        const clearDropHints = () => {
+          scanOrderBody.querySelectorAll(".scan-drop-before, .scan-drop-after")
+            .forEach((el) => el.classList.remove("scan-drop-before", "scan-drop-after"));
+        };
+        scanOrderBody.querySelectorAll(".import-hist-card--draggable").forEach((card) => {
+          card.addEventListener("dragstart", (e) => {
+            if (e.target.closest("a, button, input, select, textarea")) {
+              e.preventDefault();
+              return;
+            }
+            dragSid = card.getAttribute("data-scan-id") || "";
+            card.classList.add("is-dragging");
+            try {
+              e.dataTransfer.effectAllowed = "move";
+              e.dataTransfer.setData("text/plain", dragSid);
+            } catch (_) {}
+          });
+          card.addEventListener("dragend", () => {
+            card.classList.remove("is-dragging");
+            clearDropHints();
+            dragSid = "";
+          });
+          card.addEventListener("dragover", (e) => {
+            if (!dragSid) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const rect = card.getBoundingClientRect();
+            const before = (e.clientY - rect.top) < rect.height / 2;
+            clearDropHints();
+            card.classList.toggle("scan-drop-before", before);
+            card.classList.toggle("scan-drop-after", !before);
+            try { e.dataTransfer.dropEffect = "move"; } catch (_) {}
+          });
+          card.addEventListener("dragleave", () => {
+            card.classList.remove("scan-drop-before", "scan-drop-after");
+          });
+          card.addEventListener("drop", async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const targetSid = card.getAttribute("data-scan-id") || "";
+            const fromSid = dragSid || (() => {
+              try { return e.dataTransfer.getData("text/plain"); } catch (_) { return ""; }
+            })();
+            clearDropHints();
+            if (!fromSid || !targetSid || fromSid === targetSid) return;
+            const ordered = hostScansFor(h.id)
+              .map((s) => String(s.job?.id || s.meta?.scan_id || ""))
+              .filter(Boolean);
+            const fromIdx = ordered.indexOf(fromSid);
+            const toIdx = ordered.indexOf(targetSid);
+            if (fromIdx < 0 || toIdx < 0) return;
+            const rect = card.getBoundingClientRect();
+            const before = (e.clientY - rect.top) < rect.height / 2;
+            const next = ordered.slice();
+            next.splice(fromIdx, 1);
+            let insertAt = next.indexOf(targetSid);
+            if (insertAt < 0) return;
+            if (!before) insertAt += 1;
+            next.splice(insertAt, 0, fromSid);
+            if (next.join("\0") === ordered.join("\0")) return;
+            try {
+              await applyHostScanOrder(next);
+            } catch (err) {
+              toast(err.message || "Could not reorder scans");
+            }
+          });
+        });
+      }
       $$("[data-goto]", $("#drawerBody")).forEach((b) => {
         b.addEventListener("click", () => {
           closeDrawer();
@@ -15822,6 +16513,7 @@ title_contains = "Custom rule"
       });
       $$("[data-open-scan]", $("#drawerBody")).forEach((el) => {
         el.addEventListener("click", (e) => {
+          if (e.target.closest("[data-scan-move], [data-no-open-scan], .scan-order-controls, .import-hist-order, .import-hist-actions")) return;
           e.preventDefault();
           e.stopPropagation();
           const sid = el.getAttribute("data-open-scan");
@@ -15918,14 +16610,20 @@ title_contains = "Custom rule"
     }).filter(Boolean);
     if (!scanOpts.length) {
       return `<div class="host-scan-picker host-scan-picker--empty muted">${virt
-        ? "No import snapshots yet — inventory uses latest ingest data."
+        ? "No import snapshot yet — Processes / Files use the latest ingest blobs. Re-open this host (or Update) to rebuild a snapshot for the Imports tab."
         : "No retained scans yet — inventory uses latest available data."}</div>`;
     }
     const activeSid = String(selectedScanId || list[0]?.job?.id || list[0]?.meta?.scan_id || "");
     const active = list.find((x) => String(x.job?.id || x.meta?.scan_id || "") === activeSid) || list[0];
     const activeTags = scanTagsList(active);
+    const activeIdx = Math.max(0, list.findIndex((x) => String(x.job?.id || x.meta?.scan_id || "") === activeSid));
     return `<div class="host-scan-picker">
-      <label>${virt ? "Inventory import" : "Inventory scan"}
+      <div class="host-scan-picker-copy">
+        <span class="host-scan-picker-kicker">${virt ? "Inventory import" : "Inventory scan"}</span>
+        <span class="muted host-detail-note">#${activeIdx + 1} of ${list.length} · Processes, Files, Connections</span>
+      </div>
+      <label class="host-scan-picker-select">
+        <span class="sr-only">${virt ? "Inventory import" : "Inventory scan"}</span>
         <select id="hostDetailScanSelect" class="ml-select" title="Which finished scan feeds Processes / Files / Connections">
           ${scanOpts.join("")}
         </select>
@@ -15934,7 +16632,6 @@ title_contains = "Custom rule"
         ${hostScanTagsPreviewHtml(activeTags)}
       </div>
       <button type="button" class="btn primary tiny" id="btnViewSelectedScan" title="Open the selected scan as a full page">View ${virt ? "import" : "scan"}</button>
-      <span class="muted host-detail-note">Applies to Processes, Files, and Connections</span>
     </div>`;
   }
 

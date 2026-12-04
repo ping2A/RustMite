@@ -369,6 +369,7 @@ async fn finish_scan(
         import_folders: vec![],
         import_files: vec![],
         tags: vec![],
+        display_order: None,
         inventory: None,
     };
     store

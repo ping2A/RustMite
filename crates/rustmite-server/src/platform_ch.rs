@@ -1263,6 +1263,14 @@ pub async fn purge_all_virtual_ingest(state: &AppState) -> usize {
 
 pub async fn ensure_virtual_local(state: &AppState, host_id: Uuid) {
     let Some(ch) = state.clickhouse.as_ref() else {
+        // Even without ClickHouse: recover a missing scan snapshot from local ingest.
+        if let Ok(host) = state.store.get_host(rustmite_store::HostId(host_id)).await {
+            if host.last_scan_at.is_none() {
+                if let Err(e) = rebuild_virtual_import_scan(state, &host).await {
+                    warn!(error = %e, %host_id, "local virtual scan rebuild failed");
+                }
+            }
+        }
         return;
     };
     if let Err(e) = restore_virtual_host(ch, host_id).await {
@@ -1271,6 +1279,17 @@ pub async fn ensure_virtual_local(state: &AppState, host_id: Uuid) {
     // Soft reindex — also upgrades stale file caps (old 5k → 50k) for this host only.
     if let Err(e) = index_virtual_host_events(state.store.as_ref(), ch, host_id, false).await {
         warn!(error = %e, %host_id, "ClickHouse virtual events index failed");
+    }
+    // Chunked / partial imports often leave durable JSONL blobs without a control-plane
+    // scan (Scans tab empty, inventory picker blank). Rebuild once when missing.
+    if let Ok(host) = state.store.get_host(rustmite_store::HostId(host_id)).await {
+        if host.last_scan_at.is_none() {
+            match rebuild_virtual_import_scan(state, &host).await {
+                Ok(true) => {}
+                Ok(false) => {}
+                Err(e) => warn!(error = %e, %host_id, "virtual scan rebuild failed"),
+            }
+        }
     }
 }
 

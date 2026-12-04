@@ -1053,6 +1053,18 @@ impl Store for InMemoryStore {
                 meta.started_at = finished;
             }
         }
+        // Keep manually ordered histories consistent: new scans land as newest.
+        if meta.display_order.is_none() {
+            let max_ord = inner
+                .metas
+                .values()
+                .filter(|m| m.host_id == host_id)
+                .filter_map(|m| m.display_order)
+                .max();
+            if let Some(max) = max_ord {
+                meta.display_order = Some(max.saturating_add(1));
+            }
+        }
         inner.metas.insert(req.scan_id.0, meta);
         let keep = self.history_keep_for_host(host_id);
         let _ = Self::prune_scan_history_locked(&mut inner, Some(host_id), keep);
@@ -1093,6 +1105,53 @@ impl Store for InMemoryStore {
         drop(inner);
         self.mark_dirty();
         Ok(out)
+    }
+
+    async fn reorder_host_scans(
+        &self,
+        host_id: rustmite_proto::HostId,
+        scan_ids: Vec<Uuid>,
+    ) -> StoreResult<Vec<ScanMeta>> {
+        if scan_ids.is_empty() {
+            return Err(StoreError::Backend("scan_ids required".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for id in &scan_ids {
+            if !seen.insert(*id) {
+                return Err(StoreError::Backend("duplicate scan_id in order".into()));
+            }
+        }
+        let mut inner = self.inner.lock().map_err(|e| StoreError::Backend(e.to_string()))?;
+        for id in &scan_ids {
+            let meta = inner
+                .metas
+                .get(id)
+                .ok_or_else(|| StoreError::NotFound(format!("scan meta {id}")))?;
+            if meta.host_id != host_id {
+                return Err(StoreError::Backend(format!(
+                    "scan {id} does not belong to host {}",
+                    host_id.0
+                )));
+            }
+        }
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let n = scan_ids.len() as i64;
+        let mut updated = Vec::with_capacity(scan_ids.len());
+        for (i, id) in scan_ids.iter().enumerate() {
+            let meta = inner
+                .metas
+                .get_mut(id)
+                .ok_or_else(|| StoreError::NotFound(format!("scan meta {id}")))?;
+            // First id is newest.
+            meta.display_order = Some(base + (n - 1 - i as i64));
+            updated.push(meta.clone());
+        }
+        drop(inner);
+        self.mark_dirty();
+        Ok(updated)
     }
 
     async fn insert_observations(&self, rows: Vec<StoredObservation>) -> StoreResult<()> {
@@ -2099,6 +2158,7 @@ mod tests {
             import_folders: vec![],
             import_files: vec![],
             tags: vec![],
+            display_order: None,
             inventory: None,
         };
         store
@@ -2466,6 +2526,7 @@ mod tests {
                         import_folders: vec![],
                         import_files: vec![],
                         tags: vec![],
+                        display_order: None,
                         inventory: None,
                     },
                 );
@@ -2901,5 +2962,82 @@ mod tests {
             listed.iter().find(|f| f.id == next_id).unwrap().status,
             FindingStatus::New
         );
+    }
+
+    async fn complete_dummy_scan(store: &InMemoryStore, host: HostId, scan_id: ScanId, finished_at: &str) {
+        let meta = ScanMeta {
+            scan_id,
+            host_id: host,
+            node_id: NodeId::new_v4(),
+            outcome: rustmite_proto::ScanOutcome::Complete,
+            delivery: rustmite_proto::DeliveryReport::default(),
+            probe_version: "0.1.0".into(),
+            arch: rustmite_proto::Arch::X86_64,
+            kernel: "6.1".into(),
+            os: None,
+            os_id: None,
+            os_version: None,
+            boot_id: "x".into(),
+            caps: Default::default(),
+            collectors: vec![],
+            applicable_checks: 0,
+            fired: 0,
+            not_applicable: 0,
+            started_at: finished_at.into(),
+            finished_at: finished_at.into(),
+            duration_ms: 1,
+            bytes_from_probe: 0,
+            observation_count: 0,
+            node_signature: None,
+            import_folders: vec![],
+            import_files: vec![],
+            tags: vec![],
+            display_order: None,
+            inventory: None,
+        };
+        store
+            .complete_scan(CompleteScan {
+                scan_id,
+                meta,
+                outcome: "complete".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reorder_host_scans_sets_display_order_newest_first() {
+        let store = InMemoryStore::new();
+        let (host, scan_a) = host_with_scan(&store, "reorder-a").await;
+        complete_dummy_scan(&store, host, scan_a, "2026-01-01T00:00:00Z").await;
+        let scan_b = store
+            .enqueue_scan(EnqueueScan {
+                host_id: host,
+                check_set: "standard".into(),
+                priority: 10,
+            })
+            .await
+            .unwrap()
+            .id;
+        complete_dummy_scan(&store, host, scan_b, "2026-01-02T00:00:00Z").await;
+        // Put A first (newest), then B — opposite of finished_at.
+        let updated = store
+            .reorder_host_scans(host, vec![scan_a.0, scan_b.0])
+            .await
+            .unwrap();
+        assert_eq!(updated.len(), 2);
+        let ord_a = updated
+            .iter()
+            .find(|m| m.scan_id == scan_a)
+            .unwrap()
+            .display_order
+            .unwrap();
+        let ord_b = updated
+            .iter()
+            .find(|m| m.scan_id == scan_b)
+            .unwrap()
+            .display_order
+            .unwrap();
+        assert!(ord_a > ord_b);
     }
 }

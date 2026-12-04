@@ -41,6 +41,7 @@ Read the documents in order. Each one is self-contained enough to be handed to a
 | 16 | [`16-operator-console.md`](16-operator-console.md) | Embedded web console: findings, hosts, RPL Hunt, checks |
 | 17 | [`17-rpl-clickhouse-noise.md`](17-rpl-clickhouse-noise.md) | RPL hunting APIs, ClickHouse (dev + shared appliance image), Noise XX |
 | 18 | [`18-all-detections.md`](18-all-detections.md) | **Complete check catalog** generated from `checks/*.toml` |
+| 19 | [`19-agentless-vs-agentlite.md`](19-agentless-vs-agentlite.md) | **Agentless probe vs AgentLite** — coverage, footprint, when to use which |
 
 ### Suggested build order
 

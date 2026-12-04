@@ -159,5 +159,6 @@ Full design: `[docs/](docs/)` · walkthrough: `[docs/15-how-it-works.md](docs/15
 | `[15-how-it-works](docs/15-how-it-works.md)`         | Visual walkthrough              |
 | `[16-operator-console](docs/16-operator-console.md)` | Console, login, MFA             |
 | `[18-all-detections](docs/18-all-detections.md)`     | Detection catalog               |
+| `[19-agentless-vs-agentlite](docs/19-agentless-vs-agentlite.md)` | Full probe vs commands-only |
 
 

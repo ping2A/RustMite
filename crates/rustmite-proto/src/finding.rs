@@ -76,6 +76,10 @@ pub struct ScanMeta {
     /// Operator tags for this scan (e.g. import batch / campaign labels).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Optional manual newest-first rank for this host's scan history.
+    /// Higher sorts first. Used when wall-clock `finished_at` is wrong / missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_order: Option<i64>,
     /// Virtual-import inventory sizes. `*_in_scan` may be lower than the totals when
     /// embedding was capped to keep the control plane small; full rows live in ingest / Hunt.
     #[serde(default, skip_serializing_if = "Option::is_none")]

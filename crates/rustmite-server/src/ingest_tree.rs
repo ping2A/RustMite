@@ -1928,6 +1928,7 @@ pub async fn create_virtual_import_scan_with_provenance(
         import_folders: import_folders.to_vec(),
         import_files: import_files.to_vec(),
         tags: rustmite_store::normalize_scan_tags(scan_tags.to_vec()),
+        display_order: None,
         inventory,
     };
 

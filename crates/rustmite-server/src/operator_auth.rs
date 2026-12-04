@@ -66,6 +66,8 @@ pub struct UserRecord {
     pub id: Uuid,
     pub username: String,
     pub role: String,
+    #[serde(default)]
+    pub suspended: bool,
     pub totp_enabled: bool,
     pub webauthn_enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,6 +81,8 @@ struct UserRow {
     username: String,
     password_hash: String,
     role: String,
+    #[serde(default)]
+    suspended: bool,
     #[serde(default)]
     totp_secret: Option<String>,
     #[serde(default)]
@@ -247,11 +251,19 @@ fn user_to_record(u: &UserRow) -> UserRecord {
         id: u.id,
         username: u.username.clone(),
         role: u.role.clone(),
+        suspended: u.suspended,
         totp_enabled: u.totp_enabled,
         webauthn_enabled: !u.webauthn_credentials.is_empty(),
         webauthn_credentials: u.webauthn_credentials.iter().map(|c| c.to_public()).collect(),
         created_at: u.created_at,
     }
+}
+
+fn ensure_active(user: &UserRow) -> anyhow::Result<()> {
+    if user.suspended {
+        anyhow::bail!("account is suspended");
+    }
+    Ok(())
 }
 
 impl OperatorAuth {
@@ -304,6 +316,7 @@ impl OperatorAuth {
             username: username.trim().to_string(),
             password_hash: hash,
             role: Role::Admin.as_str().into(),
+            suspended: false,
             totp_secret: None,
             totp_enabled: false,
             webauthn_credentials: Vec::new(),
@@ -337,6 +350,7 @@ impl OperatorAuth {
         if !verify_password(password, &user.password_hash) {
             return Ok(None);
         }
+        ensure_active(user)?;
         Ok(Some(UserRowPublic::from_row(user)))
     }
 
@@ -383,6 +397,12 @@ impl OperatorAuth {
         };
         let ch = guard.mfa_challenges.remove(idx);
         let user = guard.users.iter().find(|u| u.id == ch.user_id).cloned();
+        if let Some(ref u) = user {
+            if let Err(e) = ensure_active(u) {
+                self.persist(&guard).await?;
+                return Err(e);
+            }
+        }
         self.persist(&guard).await?;
         Ok(user.map(|u| UserRowPublic::from_row(&u)))
     }
@@ -392,10 +412,18 @@ impl OperatorAuth {
         user: &UserRowPublic,
         mfa_verified: bool,
     ) -> anyhow::Result<String> {
+        if user.suspended {
+            anyhow::bail!("account is suspended");
+        }
         let token = format!("{:x}{:x}", rand::random::<u128>(), rand::random::<u128>());
         let token_hash = hash_token(&token);
         let mut guard = self.inner.write().await;
         Self::gc(&mut guard);
+        if let Some(u) = guard.users.iter().find(|u| u.id == user.id) {
+            ensure_active(u)?;
+        } else {
+            anyhow::bail!("user not found");
+        }
         let now = now_secs();
         guard.sessions.push(SessionRow {
             user_id: user.id,
@@ -433,6 +461,12 @@ impl OperatorAuth {
         let Some(user) = guard.users.iter().find(|u| u.id == session_user).cloned() else {
             return Ok(None);
         };
+        if user.suspended {
+            // Drop sessions for suspended accounts so a later unsuspend starts clean.
+            guard.sessions.retain(|s| s.user_id != session_user);
+            let _ = self.persist(&guard).await;
+            return Ok(None);
+        }
         let role = Role::parse(&user.role).unwrap_or(Role::Viewer);
         let _ = self.persist(&guard).await;
         Ok(Some(AuthContext {
@@ -488,6 +522,7 @@ impl OperatorAuth {
             username: username.to_string(),
             password_hash: hash,
             role: role.as_str().into(),
+            suspended: false,
             totp_secret: None,
             totp_enabled: false,
             webauthn_credentials: Vec::new(),
@@ -505,6 +540,7 @@ impl OperatorAuth {
         id: Uuid,
         role: Option<&str>,
         password: Option<&str>,
+        suspended: Option<bool>,
     ) -> anyhow::Result<Option<UserRecord>> {
         let mut guard = self.inner.write().await;
         let Some(idx) = guard.users.iter().position(|u| u.id == id) else {
@@ -513,9 +549,13 @@ impl OperatorAuth {
         if let Some(r) = role {
             let next = Role::parse(r).ok_or_else(|| anyhow::anyhow!("invalid role"))?;
             if guard.users[idx].role == "admin" && next != Role::Admin {
-                let admins = guard.users.iter().filter(|u| u.role == "admin").count();
-                if admins <= 1 {
-                    anyhow::bail!("cannot demote the last admin");
+                let active_admins = guard
+                    .users
+                    .iter()
+                    .filter(|u| u.role == "admin" && !u.suspended)
+                    .count();
+                if active_admins <= 1 {
+                    anyhow::bail!("cannot demote the last active admin");
                 }
             }
             guard.users[idx].role = next.as_str().into();
@@ -524,6 +564,25 @@ impl OperatorAuth {
             password_policy(&guard.users[idx].username, pw).map_err(|e| anyhow::anyhow!("{e}"))?;
             guard.users[idx].password_hash = hash_password(pw)?;
             guard.sessions.retain(|s| s.user_id != id);
+        }
+        if let Some(suspend) = suspended {
+            if suspend && !guard.users[idx].suspended {
+                if guard.users[idx].role == "admin" {
+                    let active_admins = guard
+                        .users
+                        .iter()
+                        .filter(|u| u.role == "admin" && !u.suspended)
+                        .count();
+                    if active_admins <= 1 {
+                        anyhow::bail!("cannot suspend the last active admin");
+                    }
+                }
+                guard.users[idx].suspended = true;
+                guard.sessions.retain(|s| s.user_id != id);
+                guard.mfa_challenges.retain(|c| c.user_id != id);
+            } else if !suspend {
+                guard.users[idx].suspended = false;
+            }
         }
         let rec = user_to_record(&guard.users[idx]);
         self.persist(&guard).await?;
@@ -535,10 +594,14 @@ impl OperatorAuth {
         let Some(idx) = guard.users.iter().position(|u| u.id == id) else {
             return Ok(false);
         };
-        if guard.users[idx].role == "admin" {
-            let admins = guard.users.iter().filter(|u| u.role == "admin").count();
-            if admins <= 1 {
-                anyhow::bail!("cannot delete the last admin");
+        if guard.users[idx].role == "admin" && !guard.users[idx].suspended {
+            let active_admins = guard
+                .users
+                .iter()
+                .filter(|u| u.role == "admin" && !u.suspended)
+                .count();
+            if active_admins <= 1 {
+                anyhow::bail!("cannot delete the last active admin");
             }
         }
         guard.users.remove(idx);
@@ -613,6 +676,7 @@ impl OperatorAuth {
         let Some(user) = guard.users.iter().find(|u| u.id == user_id).cloned() else {
             return Ok(None);
         };
+        ensure_active(&user)?;
         if !user.totp_enabled {
             anyhow::bail!("authenticator app is not enabled for this account");
         }
@@ -864,6 +928,7 @@ impl OperatorAuth {
         let Some(user_idx) = guard.users.iter().position(|u| u.id == pending.user_id) else {
             anyhow::bail!("user not found");
         };
+        ensure_active(&guard.users[user_idx])?;
         let cred_idx = guard.users[user_idx]
             .webauthn_credentials
             .iter()
@@ -952,6 +1017,7 @@ pub struct UserRowPublic {
     pub id: Uuid,
     pub username: String,
     pub role: String,
+    pub suspended: bool,
     pub totp_enabled: bool,
     pub totp_secret: Option<String>,
     pub webauthn_credentials: Vec<StoredCredential>,
@@ -964,6 +1030,7 @@ impl UserRowPublic {
             id: u.id,
             username: u.username.clone(),
             role: u.role.clone(),
+            suspended: u.suspended,
             totp_enabled: u.totp_enabled,
             totp_secret: u.totp_secret.clone(),
             webauthn_credentials: u.webauthn_credentials.clone(),
@@ -976,6 +1043,7 @@ impl UserRowPublic {
             id: self.id,
             username: self.username.clone(),
             role: self.role.clone(),
+            suspended: self.suspended,
             totp_enabled: self.totp_enabled,
             webauthn_enabled: !self.webauthn_credentials.is_empty(),
             webauthn_credentials: self.webauthn_credentials.iter().map(|c| c.to_public()).collect(),
@@ -1093,6 +1161,61 @@ mod tests {
             .is_some());
         assert!(auth.verify_session(&token_a).await.unwrap().is_some());
         assert!(auth.verify_session(&token_b).await.unwrap().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn suspend_blocks_login_and_sessions_without_deleting() {
+        let path = std::env::temp_dir().join(format!("rustmite-suspend-{}.json", Uuid::new_v4()));
+        let _ = std::fs::remove_file(&path);
+        let auth = OperatorAuth::open(&path, true).unwrap();
+        auth.ensure_bootstrap_admin("admin", "admin").await.unwrap();
+        let analyst = auth
+            .create_user("alice", "correct-horse-battery", "analyst")
+            .await
+            .unwrap();
+        let user = auth
+            .authenticate("alice", "correct-horse-battery")
+            .await
+            .unwrap()
+            .unwrap();
+        let token = auth.create_session(&user, true).await.unwrap();
+        assert!(auth.verify_session(&token).await.unwrap().is_some());
+
+        let updated = auth
+            .update_user(analyst.id, None, None, Some(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(updated.suspended);
+        assert!(auth.list_users().await.iter().any(|u| u.id == analyst.id && u.suspended));
+        let err = auth
+            .authenticate("alice", "correct-horse-battery")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("suspended"));
+        assert!(auth.verify_session(&token).await.unwrap().is_none());
+
+        let resumed = auth
+            .update_user(analyst.id, None, None, Some(false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!resumed.suspended);
+        assert!(auth
+            .authenticate("alice", "correct-horse-battery")
+            .await
+            .unwrap()
+            .is_some());
+
+        let admin = auth.list_users().await.into_iter().find(|u| u.username == "admin").unwrap();
+        let refuse = auth
+            .update_user(admin.id, None, None, Some(true))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refuse.contains("last active admin"));
         let _ = std::fs::remove_file(&path);
     }
 }
